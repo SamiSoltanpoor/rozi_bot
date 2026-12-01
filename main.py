@@ -1,3 +1,4 @@
+import array
 import platform
 import shutil
 import threading
@@ -21,6 +22,8 @@ def contains_any(normalized_text: str, phrases: list) -> str:
 
 # نام دستگاه‌هایی که معمولاً میکروفون واقعی‌اند (نه خروجی صدا)
 _MIC_HINTS = ("usb", "microphone", "mic (", "mic,", "webcam", "headset", "capture")
+# شمارهٔ دستگاه‌های ورودی موجود؛ برای پیشنهاد جایگزین در پیام‌های خطا
+_MIC_OPTIONS = []
 
 
 def _input_devices() -> list:
@@ -48,9 +51,59 @@ def _input_devices() -> list:
         audio.terminate()
 
 
+def _peak_level(data: bytes) -> int:
+    """بیشترین دامنهٔ نمونه‌های ۱۶ بیتی (بدون audioop که در پایتون ۳.۱۳ حذف شده)."""
+    if len(data) < 2:
+        return 0
+    if len(data) % 2:
+        data = data[:-1]
+    samples = array.array("h", data)
+    try:
+        return max(max(samples), -min(samples))
+    except ValueError:
+        return 0
+
+
+def _probe_peak(device_index: int, seconds: float = 0.6) -> int:
+    """سطح صدای یک دستگاه ورودی را می‌سنجد؛ ‎-1 یعنی دستگاه باز نشد."""
+    try:
+        import pyaudio
+    except ImportError:
+        return -1
+
+    rate, chunk = 16000, 1024
+    audio = pyaudio.PyAudio()
+    stream = None
+    try:
+        stream = audio.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=rate,
+            input=True,
+            input_device_index=device_index,
+            frames_per_buffer=chunk,
+        )
+        peak = 0
+        for _ in range(max(1, int(rate * seconds / chunk))):
+            peak = max(peak, _peak_level(stream.read(chunk, exception_on_overflow=False)))
+        return peak
+    except Exception:
+        return -1
+    finally:
+        if stream is not None:
+            try:
+                stream.stop_stream()
+                stream.close()
+            except Exception:
+                pass
+        audio.terminate()
+
+
 def _pick_microphone():
     """انتخاب میکروفون: مقدار MIC_DEVICE (شماره یا بخشی از نام) یا انتخاب خودکار."""
+    global _MIC_OPTIONS
     devices = _input_devices()
+    _MIC_OPTIONS = [index for index, _ in devices]
     if devices:
         print("[Voice] دستگاه‌های ورودی صدا:")
         for index, name in devices:
@@ -79,10 +132,23 @@ def _pick_microphone():
         else:
             return sr.Microphone(device_index=index)
 
-    # خودکار: اول میکروفون واقعی (USB/هدست/وبکم)، بعد پیش‌فرض سیستم اگر ورودی دارد
+    # خودکار: هر دستگاه ورودی را لحظه‌ای تست می‌کنیم و آن که واقعاً صدا می‌دهد را برمی‌داریم
     hinted = [i for i, name in devices if any(h in name.lower() for h in _MIC_HINTS)]
-    if hinted:
-        return sr.Microphone(device_index=hinted[0])
+    for_probe = hinted or [index for index, _ in devices]
+    if for_probe:
+        print("[Voice] در حال سنجش دستگاه‌های ورودی (چند لحظه سکوت کنید)...")
+        best_index, best_peak = None, -1
+        for index in for_probe:
+            peak = _probe_peak(index)
+            if peak < 0:
+                print(f"  [{index}] باز نشد")
+                continue
+            print(f"  [{index}] سطح صدا: {peak}")
+            if peak > best_peak:
+                best_index, best_peak = index, peak
+        if best_index is not None:
+            print(f"[Voice] بلندترین سیگنال از دستگاه {best_index} بود.")
+            return sr.Microphone(device_index=best_index)
 
     known = {index for index, _ in devices}
     try:
@@ -143,6 +209,20 @@ def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
 
                 audio = recognizer.listen(source, timeout=5, phrase_time_limit=10)
                 silent_rounds = 0
+                peak = _peak_level(audio.get_raw_data())
+                print(f"[Voice] سطح صدا: {peak}")
+                if peak < 100:
+                    others = [i for i in _MIC_OPTIONS if i != mic.device_index]
+                    tip = ""
+                    if others:
+                        tip = (
+                            f" دستگاه‌های دیگر: {others}؛ مثلاً "
+                            f"MIC_DEVICE={others[0]} python3 main.py"
+                        )
+                    print(
+                        "[Voice] میکروفون تقریباً سکوت می‌دهد؛ یا دستگاه اشتباه انتخاب شده "
+                        f"یا میکروفون قطع/بی‌صدا است.{tip}"
+                    )
                 text = recognizer.recognize_google(audio, language="fa-IR")
                 norm_text = normalize_persian(text)
                 print(f"[User]: {text}")
@@ -204,6 +284,7 @@ def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
                     )
                 continue
             except sr.UnknownValueError:
+                print("[Voice] صدا رسید ولی گفتار تشخیص داده نشد (واضح‌تر و نزدیک‌تر بگویید).")
                 continue
             except sr.RequestError as req_err:
                 print(f"[STT Error] خطا در ارتباط با سرویس تشخیص گفتار: {req_err}")
