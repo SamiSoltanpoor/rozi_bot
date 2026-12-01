@@ -1,0 +1,10 @@
+openai
+requests
+curl_cffi
+SpeechRecognition
+pyaudio
+pygame
+balethon
+edge-tts
+Pillow
+pyserial
