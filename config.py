@@ -36,6 +36,10 @@ BALE_TOKEN = os.getenv("BALE_TOKEN", "1621786181:SgXHzL_Tramcc1iqk7pBTZ7iL8IeBAX
 # مسیر فایل دیتابیس دائمی سوالات سفارشی
 DB_PATH = "rozi_custom_qa.db"
 
+# میکروفون: "auto" یعنی انتخاب خودکار (میکروفون USB ترجیح داده می‌شود)
+# در صورت نیاز شماره یا بخشی از نام دستگاه، مثل "2" یا "USB"
+MIC_DEVICE = os.getenv("MIC_DEVICE", "auto")
+
 # کلمات بیدارباش و خداحافظی
 WAKE_WORDS = ["سلام رزی", "سلام روزی", "سلام"]
 SLEEP_WORDS = ["خداحافظ", "خدا حافظ", "خدافظ", "فعلا", "بای"]

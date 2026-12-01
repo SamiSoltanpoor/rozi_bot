@@ -18,6 +18,20 @@ git clone https://github.com/Aravind-Krishnan-S/emo-bot.git
 
 در غیر این صورت برنامه به صورت خودکار چهره انیمیشنی برداری شبیه Emo-Bot را نمایش می‌دهد.
 
+## اجرا روی رزبری‌پای (Raspberry Pi)
+```bash
+sudo apt install -y flac portaudio19-dev python3-pyaudio
+pip install -r requirements.txt
+python3 main.py
+```
+- روی رزبری (aarch64) ارسال صدا به Google به ابزار `flac` نیاز دارد؛ بدون آن شنیدن حرف شما با خطا متوقف می‌شود.
+- در شروع اجرا فهرست دستگاه‌های ورودی صدا چاپ می‌شود. اگر میکروفون اشتباه انتخاب شد، شماره یا بخشی از نامش را در `MIC_DEVICE` بگذارید:
+  ```bash
+  MIC_DEVICE=2 python3 main.py
+  MIC_DEVICE=USB python3 main.py
+  ```
+- تست سریع میکروفون: `python3 -m speech_recognition` و برای دیدن کارت صدا: `arecord -l`
+
 ## اجرای برنامه
 ```bash
 python main.py

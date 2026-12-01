@@ -1,6 +1,8 @@
+import platform
+import shutil
 import threading
 import speech_recognition as sr
-from config import WAKE_WORDS, SLEEP_WORDS
+from config import WAKE_WORDS, SLEEP_WORDS, MIC_DEVICE
 from qa_store import init_db, normalize_persian, find_custom_answer
 from ai_engine import RoziAI, speak_natural
 from bale_bot import start_bale_bot_thread
@@ -17,20 +19,117 @@ def contains_any(normalized_text: str, phrases: list) -> str:
     return ""
 
 
+# نام دستگاه‌هایی که معمولاً میکروفون واقعی‌اند (نه خروجی صدا)
+_MIC_HINTS = ("usb", "microphone", "mic (", "mic,", "webcam", "headset", "capture")
+
+
+def _input_devices() -> list:
+    """دستگاه‌هایی که واقعاً ورودی صدا دارند.
+
+    روی رزبری‌پای دستگاه پیش‌فرض اغلب فقط پخش است (هدفون/HDMI) و ضبط از آن
+    سکوت می‌دهد؛ پس فهرست دستگاه‌های ورودی را مستقیم از PyAudio می‌گیریم.
+    """
+    try:
+        import pyaudio
+    except ImportError:
+        return []
+
+    audio = pyaudio.PyAudio()
+    try:
+        devices = []
+        for index in range(audio.get_device_count()):
+            info = audio.get_device_info_by_index(index)
+            if int(info.get("maxInputChannels", 0) or 0) > 0:
+                devices.append((index, str(info.get("name", ""))))
+        return devices
+    except Exception:
+        return []
+    finally:
+        audio.terminate()
+
+
+def _pick_microphone():
+    """انتخاب میکروفون: مقدار MIC_DEVICE (شماره یا بخشی از نام) یا انتخاب خودکار."""
+    devices = _input_devices()
+    if devices:
+        print("[Voice] دستگاه‌های ورودی صدا:")
+        for index, name in devices:
+            print(f"  [{index}] {name}")
+
+    want = (MIC_DEVICE or "auto").strip()
+    if want.lower() not in ("", "auto", "default"):
+        index = None
+        if want.isdigit():
+            index = int(want)
+        else:
+            index = next(
+                (i for i, name in devices if want.lower() in name.lower()), None
+            )
+            if index is None:
+                try:
+                    names = sr.Microphone.list_microphone_names()
+                except Exception:
+                    names = []
+                index = next(
+                    (i for i, name in enumerate(names) if want.lower() in name.lower()),
+                    None,
+                )
+        if index is None:
+            print(f"[Voice] میکروفونی با نام «{want}» پیدا نشد؛ خودکار انتخاب می‌شود.")
+        else:
+            return sr.Microphone(device_index=index)
+
+    # خودکار: اول میکروفون واقعی (USB/هدست/وبکم)، بعد پیش‌فرض سیستم اگر ورودی دارد
+    hinted = [i for i, name in devices if any(h in name.lower() for h in _MIC_HINTS)]
+    if hinted:
+        return sr.Microphone(device_index=hinted[0])
+
+    known = {index for index, _ in devices}
+    try:
+        import pyaudio
+
+        audio = pyaudio.PyAudio()
+        try:
+            default_index = int(audio.get_default_input_device_info()["index"])
+        finally:
+            audio.terminate()
+    except Exception:
+        default_index = None
+
+    if default_index in known:
+        return sr.Microphone(device_index=default_index)
+    if devices:
+        return sr.Microphone(device_index=devices[0][0])
+    return sr.Microphone()
+
+
+def _warn_if_flac_missing() -> None:
+    """روی رزبری (aarch64) ارسال صدا به Google بدون ابزار flac ممکن نیست."""
+    machine = platform.machine().lower()
+    if machine.startswith(("aarch64", "arm")) and shutil.which("flac") is None:
+        print(
+            "[Voice] هشدار: ابزار flac نصب نیست و بدون آن Google STT جواب نمی‌دهد. "
+            "نصب با: sudo apt install flac"
+        )
+
+
 def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
     recognizer = sr.Recognizer()
     recognizer.pause_threshold = 0.9
     ai = RoziAI()
     is_awake = False
+    silent_rounds = 0
 
+    _warn_if_flac_missing()
     try:
-        mic = sr.Microphone()
+        mic = _pick_microphone()
     except Exception as exc:
         print(f"[Mic Error] میکروفون پیدا نشد: {exc}")
         state.set("sleep", "Microphone Not Found!")
         return
 
     with mic as source:
+        print(f"[Voice] ضبط از دستگاه شمارهٔ {mic.device_index} شروع شد.")
         print("[Voice] در حال کالیبراسیون نویز محیط...")
         recognizer.adjust_for_ambient_noise(source, duration=1.0)
         print("[Voice] آماده است. برای شروع بگویید «سلام» یا «سلام رزی».")
@@ -43,6 +142,7 @@ def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
                     state.set("sleep", "Sleeping - Say 'Salam' or 'Salam Rozi'")
 
                 audio = recognizer.listen(source, timeout=5, phrase_time_limit=10)
+                silent_rounds = 0
                 text = recognizer.recognize_google(audio, language="fa-IR")
                 norm_text = normalize_persian(text)
                 print(f"[User]: {text}")
@@ -95,6 +195,13 @@ def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
                 state.set("idle", "Ready")
 
             except sr.WaitTimeoutError:
+                silent_rounds += 1
+                if silent_rounds == 6:
+                    print(
+                        "[Voice] حدود ۳۰ ثانیه هیچ صدایی از میکروفون نرسید. اگر حرف زدید و "
+                        "این پیام تکرار می‌شود، میکروفون درست انتخاب نشده یا قطع است؛ "
+                        "شماره یا بخشی از نام دستگاه را در MIC_DEVICE بگذارید."
+                    )
                 continue
             except sr.UnknownValueError:
                 continue
