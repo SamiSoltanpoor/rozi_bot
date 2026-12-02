@@ -8,6 +8,7 @@ from qa_store import init_db, normalize_persian, find_custom_answer
 from ai_engine import RoziAI, speak_natural
 from bale_bot import start_bale_bot_thread
 from face_ui import SharedState, EmoBotFace
+from mic_picker import MicChoice
 from servo_link import hands
 
 
@@ -64,6 +65,10 @@ def _peak_level(data: bytes) -> int:
         return 0
 
 
+# بعضی کارت‌های USB فقط نرخ‌های خاص را قبول می‌کنند (۱۶ کیلوهرتز را رد می‌کنند)
+_PROBE_RATES = (44100, 48000, 16000)
+
+
 def _probe_peak(device_index: int, seconds: float = 0.6) -> int:
     """سطح صدای یک دستگاه ورودی را می‌سنجد؛ ‎-1 یعنی دستگاه باز نشد."""
     try:
@@ -71,32 +76,96 @@ def _probe_peak(device_index: int, seconds: float = 0.6) -> int:
     except ImportError:
         return -1
 
-    rate, chunk = 16000, 1024
+    chunk = 1024
     audio = pyaudio.PyAudio()
-    stream = None
     try:
-        stream = audio.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=rate,
-            input=True,
-            input_device_index=device_index,
-            frames_per_buffer=chunk,
-        )
-        peak = 0
-        for _ in range(max(1, int(rate * seconds / chunk))):
-            peak = max(peak, _peak_level(stream.read(chunk, exception_on_overflow=False)))
-        return peak
-    except Exception:
+        for rate in _PROBE_RATES:
+            stream = None
+            try:
+                stream = audio.open(
+                    format=pyaudio.paInt16,
+                    channels=1,
+                    rate=rate,
+                    input=True,
+                    input_device_index=device_index,
+                    frames_per_buffer=chunk,
+                )
+                peak = 0
+                for _ in range(max(1, int(rate * seconds / chunk))):
+                    peak = max(
+                        peak, _peak_level(stream.read(chunk, exception_on_overflow=False))
+                    )
+                return peak
+            except Exception:
+                continue
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except Exception:
+                        pass
         return -1
     finally:
-        if stream is not None:
-            try:
-                stream.stop_stream()
-                stream.close()
-            except Exception:
-                pass
         audio.terminate()
+
+
+def _mic_env_set() -> bool:
+    """آیا کاربر دستگاه را دستی با MIC_DEVICE تعیین کرده است؟"""
+    return (MIC_DEVICE or "").strip().lower() not in ("", "auto", "default")
+
+
+def _preselect_index(devices) -> int:
+    """میکروفون پیشنهادی برای شروع انتخاب (MIC_DEVICE یا دستگاه پیش‌فرض سیستم)."""
+    known = {index for index, _ in devices}
+    want = (MIC_DEVICE or "auto").strip()
+    if want.lower() not in ("", "auto", "default"):
+        if want.isdigit() and int(want) in known:
+            return int(want)
+        match = next((i for i, name in devices if want.lower() in name.lower()), None)
+        if match is not None:
+            return match
+    try:
+        import pyaudio
+
+        audio = pyaudio.PyAudio()
+        try:
+            default_index = int(audio.get_default_input_device_info()["index"])
+        finally:
+            audio.terminate()
+        if default_index in known:
+            return default_index
+    except Exception:
+        pass
+    return devices[0][0] if devices else 0
+
+
+def _microphone_from_picker(picker, stop_event, state):
+    """فهرست میکروفون‌ها را روی صفحه نشان می‌دهد و منتظر انتخاب کاربر می‌ماند."""
+    global _MIC_OPTIONS
+    devices = _input_devices()
+    _MIC_OPTIONS = [index for index, _ in devices]
+    if not devices:
+        print("[Voice] هیچ دستگاه ورودی صدایی پیدا نشد؛ انتخاب خودکار انجام می‌شود.")
+        picker.cancel()
+        return None
+
+    picker.set_devices(devices, _preselect_index(devices))
+    print("[Voice] فهرست میکروفون‌ها روی صفحه آمد؛ با بالا/پایین و Enter (یا کلیک) انتخاب کنید.")
+    state.set("idle", "Choose microphone")
+
+    while not stop_event.is_set() and not picker.wait(0.25):
+        pass
+
+    if stop_event.is_set():
+        picker.cancel()
+        return None
+
+    index = picker.result()
+    if index is None:
+        return None
+    print(f"[Voice] میکروفون انتخاب شد: [{index}] {picker.result_name()}")
+    return sr.Microphone(device_index=index)
 
 
 def _pick_microphone():
@@ -132,14 +201,22 @@ def _pick_microphone():
         else:
             return sr.Microphone(device_index=index)
 
-    # خودکار: هر دستگاه ورودی را لحظه‌ای تست می‌کنیم و آن که واقعاً صدا می‌دهد را برمی‌داریم
+    # خودکار: هر دستگاه ورودی را می‌سنجیم و آن که واقعاً صدا می‌دهد را برمی‌داریم.
+    # اگر چند دستگاه باشند باید هنگام سنجش حرف بزنید؛ وگرنه نویز بلندگو با صدای
+    # میکروفون قابل تفکیک نیست (هر دو سکوت/نویز می‌دهند).
     hinted = [i for i, name in devices if any(h in name.lower() for h in _MIC_HINTS)]
     for_probe = hinted or [index for index, _ in devices]
     if for_probe:
-        print("[Voice] در حال سنجش دستگاه‌های ورودی (چند لحظه سکوت کنید)...")
+        if len(for_probe) > 1:
+            print("[Voice] سنجش میکروفون‌ها — همین حالا یک جملهٔ بلند بگویید...")
+            window = 1.5
+        else:
+            print("[Voice] در حال سنجش میکروفون...")
+            window = 0.6
+
         best_index, best_peak = None, -1
         for index in for_probe:
-            peak = _probe_peak(index)
+            peak = _probe_peak(index, seconds=window)
             if peak < 0:
                 print(f"  [{index}] باز نشد")
                 continue
@@ -179,19 +256,32 @@ def _warn_if_flac_missing() -> None:
         )
 
 
-def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
+def voice_assistant_loop(state: SharedState, stop_event: threading.Event,
+                         picker: MicChoice = None):
     recognizer = sr.Recognizer()
     recognizer.pause_threshold = 0.9
     ai = RoziAI()
     is_awake = False
     silent_rounds = 0
+    unrecognized_rounds = 0
 
     _warn_if_flac_missing()
     try:
-        mic = _pick_microphone()
+        if picker is not None and not _mic_env_set():
+            # انتخاب میکروفون از داخل خود برنامه (صفحهٔ چهره)
+            mic = _microphone_from_picker(picker, stop_event, state)
+        else:
+            if picker is not None:
+                picker.cancel()  # دستگاه دستی در MIC_DEVICE تعیین شده است
+            mic = _pick_microphone()
     except Exception as exc:
+        if picker is not None:
+            picker.cancel()
         print(f"[Mic Error] میکروفون پیدا نشد: {exc}")
         state.set("sleep", "Microphone Not Found!")
+        return
+
+    if mic is None:
         return
 
     with mic as source:
@@ -209,6 +299,7 @@ def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
 
                 audio = recognizer.listen(source, timeout=5, phrase_time_limit=10)
                 silent_rounds = 0
+                unrecognized_rounds = 0
                 peak = _peak_level(audio.get_raw_data())
                 print(f"[Voice] سطح صدا: {peak}")
                 if peak < 100:
@@ -284,7 +375,15 @@ def voice_assistant_loop(state: SharedState, stop_event: threading.Event):
                     )
                 continue
             except sr.UnknownValueError:
+                unrecognized_rounds += 1
                 print("[Voice] صدا رسید ولی گفتار تشخیص داده نشد (واضح‌تر و نزدیک‌تر بگویید).")
+                if unrecognized_rounds == 3:
+                    others = [i for i in _MIC_OPTIONS if i != mic.device_index]
+                    if others:
+                        print(
+                            "[Voice] اگر چند بار پشت سر هم همین اتفاق افتاد، احتمالاً این دستگاه"
+                            f" صدای درستی نمی‌دهد؛ با MIC_DEVICE={others[0]} python3 main.py تست کنید."
+                        )
                 continue
             except sr.RequestError as req_err:
                 print(f"[STT Error] خطا در ارتباط با سرویس تشخیص گفتار: {req_err}")
@@ -303,14 +402,17 @@ def main():
     bale_thread = threading.Thread(target=start_bale_bot_thread, daemon=True)
     bale_thread.start()
 
+    # فهرست میکروفون‌ها در همان صفحهٔ رزی نمایش داده می‌شود
+    picker = MicChoice()
+
     # اجرای حلقه میکروفون و هوش مصنوعی در پس‌زمینه
     voice_thread = threading.Thread(
-        target=voice_assistant_loop, args=(state, stop_event), daemon=True
+        target=voice_assistant_loop, args=(state, stop_event, picker), daemon=True
     )
     voice_thread.start()
 
     # اجرای چهره ربات در ترد اصلی (الزام Pygame)
-    face = EmoBotFace(state, stop_event, assets_dir="emo-bot")
+    face = EmoBotFace(state, stop_event, assets_dir="emo-bot", mic_picker=picker)
     try:
         face.run()
     finally:

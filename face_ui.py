@@ -7,6 +7,8 @@ import time
 import pygame
 from PIL import Image, ImageSequence
 
+from fa_text import to_display
+
 
 class SharedState:
     """اشتراک‌گذاری امن وضعیت چهره بین تردها"""
@@ -42,9 +44,54 @@ def _ease_out(t):
     return 1 - (1 - t) * (1 - t)
 
 
+# فونت‌هایی که فرم‌های نمایشی فارسی/عربی دارند (ویندوز و رزبری‌پای)
+_FONT_CANDIDATES = {
+    False: (
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/tahoma.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Regular.ttf",
+        "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Regular.ttf",
+    ),
+    True: (
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/tahomabd.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabicUI-Bold.ttf",
+        "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Bold.ttf",
+    ),
+}
+_RESOLVED_FONTS = {}
+
+
+def _resolve_font(bold: bool) -> str:
+    """مسیر یک فونت با پشتیبانی فارسی را پیدا می‌کند (خروجی خالی = فونت پیش‌فرض)."""
+    key = bool(bold)
+    if key in _RESOLVED_FONTS:
+        return _RESOLVED_FONTS[key]
+    path = ""
+    for candidate in _FONT_CANDIDATES[key]:
+        if os.path.isfile(candidate):
+            path = candidate
+            break
+    if not path:
+        path = (
+            pygame.font.match_font(
+                "tahoma,segoeui,dejavusans,notosansarabic,liberationsans", bold=key
+            )
+            or ""
+        )
+    _RESOLVED_FONTS[key] = path
+    return path
+
+
 class EmoBotFace:
-    WIDTH, HEIGHT = 880, 520
-    MAX_SCALE = 2.0  # حداکثر کیفیت رندر داخلی
+    WIDTH, HEIGHT = 880, 520  # فقط مرجع نسبت‌ها؛ چیدمان با اندازهٔ واقعی صفحه تنظیم می‌شود
+    MAX_PIXELS = 2560 * 1440  # سقف رزولوشن رندر داخلی برای صفحه‌های بزرگ‌تر
 
     PALETTE = {
         "sleep": (58, 118, 158),
@@ -64,12 +111,34 @@ class EmoBotFace:
     }
 
     def __init__(self, shared_state: SharedState, stop_event: threading.Event,
-                 assets_dir: str = "emo-bot", fullscreen: bool = True):
+                 assets_dir: str = "emo-bot", fullscreen: bool = True,
+                 mic_picker=None):
         self.state = shared_state
         self.stop_event = stop_event
+        self.picker = mic_picker
+        self._fonts = {}
+        self._text_cache = {}
+        self._overlay = None
+        self._cursor_visible = None
+        self._picker_scroll = 0
+        self._clock_text = ""
+
+        # ذرات پس‌زمینه (مختصات نسبی تا با تغییر رزولوشن هم درست باشند)
+        rng = random.Random(2024)
+        self._particles = [
+            (
+                rng.uniform(0.03, 0.97),
+                rng.uniform(0.08, 0.94),
+                rng.uniform(0.8, 2.4),
+                rng.uniform(0.35, 1.15),
+                rng.uniform(0, math.tau),
+            )
+            for _ in range(34)
+        ]
         self.width, self.height = self.WIDTH, self.HEIGHT
         self.fullscreen = fullscreen
-        self.scale = self.MAX_SCALE
+        self._window_size = None  # اندازهٔ پنجره در حالت غیر فول‌اسکرین
+        self.scale = 1.0
         self.screen = None
         self._canvas = None
         self._layer = None
@@ -258,32 +327,46 @@ class EmoBotFace:
     # حلقه اصلی
     # ------------------------------------------------------------------ #
     def _init_display(self):
-        """ساخت پنجره؛ در حالت فول‌اسکرین، تصویر با حفظ نسبت در کل صفحه پخش می‌شود."""
+        """پنجره را با اندازهٔ واقعی صفحه می‌سازد تا در هر نمایشگری تمام‌صفحه پر شود."""
         if self.fullscreen:
             self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-            pygame.mouse.set_visible(False)
+            pygame.mouse.set_visible(self.picker is not None and self.picker.visible)
         else:
-            self.screen = pygame.display.set_mode((self.width, self.height))
+            size = self._window_size or (self.width, self.height)
+            self.screen = pygame.display.set_mode(size, pygame.RESIZABLE)
+            self._window_size = self.screen.get_size()
             pygame.mouse.set_visible(True)
 
         screen_w, screen_h = self.screen.get_size()
-        fit = min(screen_w / self.width, screen_h / self.height)
-        self._target = (max(1, int(self.width * fit)), max(1, int(self.height * fit)))
-        self._offset = (
-            (screen_w - self._target[0]) // 2,
-            (screen_h - self._target[1]) // 2,
-        )
-        self._canvas = pygame.Surface(self._target)
+        screen_w, screen_h = max(320, screen_w), max(240, screen_h)
 
-        # رندر داخلی با حداکثر کیفیت معقول، سپس مقیاس دقیق به اندازه صفحه
-        self.scale = max(1.0, min(fit, self.MAX_SCALE))
-        self._layer = pygame.Surface(
-            (int(self.width * self.scale), int(self.height * self.scale))
-        )
-        self._build_background(*self._layer.get_size())
+        # فقط برای نمایشگرهای بزرگ‌تر از سقف، ابعاد رندر را کاهش می‌دهیم
+        budget = (self.MAX_PIXELS / float(screen_w * screen_h)) ** 0.5
+        shrink = min(1.0, budget)
+        layer_w = max(320, int(screen_w * shrink))
+        layer_h = max(240, int(screen_h * shrink))
+
+        # واحد اندازه‌ها نسبت به صفحه: روی هر نسبت تصویری چهره متناسب می‌ماند.
+        # در صفحه‌های عمودی/باریک اجازه می‌دهیم کمی بزرگ‌تر شود تا فضا خالی نماند.
+        height_fit = layer_h / self.height
+        width_fit = layer_w / self.width
+        self.scale = max(0.7, min(height_fit, width_fit * 1.8))
+        self._layer = pygame.Surface((layer_w, layer_h))
+        self._overlay = pygame.Surface((layer_w, layer_h), pygame.SRCALPHA)
+        self._cursor_visible = None
+
+        self._target = (screen_w, screen_h)
+        self._offset = (0, 0)
+        if (layer_w, layer_h) == (screen_w, screen_h):
+            self._canvas = None  # بدون واسطه؛ تصویر مستقیم و شارپ روی صفحه
+        else:
+            self._canvas = pygame.Surface((screen_w, screen_h))
+
+        self._build_background(layer_w, layer_h)
         self._glow_scaled.clear()
         self._glow_tinted.clear()
         self._shade_cache.clear()
+        self._text_cache.clear()
 
     def run(self):
         pygame.init()
@@ -297,15 +380,24 @@ class EmoBotFace:
         while not self.stop_event.is_set():
             dt = min(clock.tick(60) / 1000.0, 0.05)
 
-            for event in pygame.event.get():
+            events = pygame.event.get()
+            picker_visible = self.picker is not None and self.picker.visible
+            self._sync_cursor(picker_visible)
+
+            for event in events:
                 if event.type == pygame.QUIT:
                     self.stop_event.set()
+                elif event.type == pygame.VIDEORESIZE and not self.fullscreen:
+                    self._window_size = (max(320, event.w), max(240, event.h))
+                    self._init_display()
                 elif event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
                         self.stop_event.set()
                     elif event.key == pygame.K_F11:
                         self.fullscreen = not self.fullscreen
                         self._init_display()
+            if picker_visible:
+                self._handle_picker_events(events)
 
             emotion, _ = self.state.get()
             self._animate(emotion, dt)
@@ -324,9 +416,17 @@ class EmoBotFace:
             else:
                 self._draw_scene(layer, emotion, color)
 
-            self.screen.fill((4, 6, 12))  # هم‌رنگ لبهٔ پس‌زمینه تا نوارها دیده نشوند
-            pygame.transform.smoothscale(layer, self._target, self._canvas)
-            self.screen.blit(self._canvas, self._offset)
+            if picker_visible:
+                self._draw_picker(layer)
+            else:
+                self._draw_hud(layer, emotion, color)
+
+            if self._canvas is None:
+                # اندازهٔ لایه دقیقاً اندازهٔ صفحه است: بدون نوار سیاه و بدون افت کیفیت
+                self.screen.blit(layer, (0, 0))
+            else:
+                pygame.transform.smoothscale(layer, self._target, self._canvas)
+                self.screen.blit(self._canvas, self._offset)
             pygame.display.flip()
             self._frame_index += 1
 
@@ -378,7 +478,7 @@ class EmoBotFace:
     # ------------------------------------------------------------------ #
     def _draw_scene(self, layer, emotion, color):
         s = self.scale
-        w, h = self.width * s, self.height * s
+        w, h = layer.get_size()
         cx, cy = w // 2, int(h * 0.44)
         spacing = int(168 * s)
         eye_w, eye_h = int(138 * s), int(152 * s)
@@ -386,6 +486,8 @@ class EmoBotFace:
 
         breathing = math.sin(self._breath) * 3.0 * s
         pulse = (math.sin(self._pulse) + 1) * 0.5
+
+        self._draw_particles(layer, color, s)
 
         glow_strength = 0.5 + 0.5 * pulse
         if emotion == "sleep":
@@ -504,3 +606,329 @@ class EmoBotFace:
             fade = 1.0 - abs(i - bars // 2) / (bars * 0.85)
             shade = _lerp_color(color, (255, 255, 255), 0.25 * fade)
             pygame.draw.rect(layer, shade, rect, border_radius=width // 2)
+
+    # ------------------------------------------------------------------ #
+    # متن فارسی
+    # ------------------------------------------------------------------ #
+    def _font(self, size, bold=False):
+        key = (int(size), bool(bold))
+        font = self._fonts.get(key)
+        if font is None:
+            path = _resolve_font(bold)
+            try:
+                font = pygame.font.Font(path or None, int(size))
+            except Exception:
+                font = pygame.font.Font(None, int(size))
+            self._fonts[key] = font
+        return font
+
+    def _text_surface(self, text, size, color, bold=False, rtl=True):
+        """رندر متن با کش؛ متن فارسی قبل از رندر متصل و راست‌به‌چپ می‌شود."""
+        content = to_display(text) if rtl else str(text or "")
+        key = (content, int(size), bool(bold), tuple(color))
+        surface = self._text_cache.get(key)
+        if surface is None:
+            surface = self._font(size, bold).render(content, True, tuple(color))
+            if len(self._text_cache) > 500:
+                self._text_cache.clear()
+            self._text_cache[key] = surface
+        return surface
+
+    def _blit_text(self, layer, text, size, color, topleft=None, center=None,
+                   bold=False, rtl=True):
+        surface = self._text_surface(text, size, color, bold=bold, rtl=rtl)
+        rect = surface.get_rect()
+        if center is not None:
+            rect.center = center
+        else:
+            rect.topleft = topleft or (0, 0)
+        layer.blit(surface, rect)
+        return rect
+
+    def _fit_text(self, text, size, max_width, bold=False, rtl=True):
+        """متن بلند (مثل نام دستگاه) را با «…» کوتاه می‌کند تا در ردیف جا شود."""
+        text = str(text or "")
+        font = self._font(size, bold)
+        measure = (lambda value: font.size(to_display(value) if rtl else value)[0])
+        if measure(text) <= max_width:
+            return text
+        trimmed = text
+        while trimmed and measure(trimmed + "…") > max_width:
+            trimmed = trimmed[:-1]
+        return (trimmed + "…") if trimmed else ""
+
+    # ------------------------------------------------------------------ #
+    # پس‌زمینهٔ متحرک
+    # ------------------------------------------------------------------ #
+    def _draw_particles(self, layer, color, s):
+        w, h = layer.get_size()
+        for nx, ny, radius, speed, phase in self._particles:
+            drift = math.sin(self._breath * 0.35 * speed + phase)
+            px = nx * w + drift * 12 * s
+            py = ny * h + math.cos(self._breath * 0.22 * speed + phase) * 16 * s
+            if not (0 <= px <= w and 0 <= py <= h):
+                continue
+            shade = _lerp_color((10, 16, 28), color, 0.16 + 0.12 * (0.5 + 0.5 * drift))
+            pygame.draw.circle(layer, shade, (int(px), int(py)), max(1, int(radius * s)))
+
+    # ------------------------------------------------------------------ #
+    # HUD
+    # ------------------------------------------------------------------ #
+    _STATUS_FA = {
+        "sleep": ("در حالت خواب", "برای بیدار شدن بگویید «سلام رزی»"),
+        "idle": ("آماده", "سؤال‌تان را بپرسید"),
+        "listening": ("در حال گوش دادن", "حرف بزنید؛ رزی می‌شنود"),
+        "thinking": ("در حال فکر کردن", "لطفاً کمی صبر کنید"),
+        "speaking": ("در حال صحبت", "رزی پاسخ می‌دهد"),
+        "happy": ("سلام!", "خوش آمدید"),
+    }
+
+    def _draw_hud(self, layer, emotion, color):
+        s = self.scale
+        w, h = layer.get_size()
+        accent = tuple(max(0, min(255, int(c))) for c in color)
+        frame = _lerp_color((7, 11, 20), accent, 0.40)
+        muted = _lerp_color((11, 17, 27), accent, 0.60)
+
+        # کادر گوشه‌ها
+        inset, segment, thickness = int(26 * s), int(44 * s), max(2, int(2 * s))
+        for x_dir, y_dir, px, py in (
+            (1, 1, inset, inset),
+            (-1, 1, w - inset, inset),
+            (1, -1, inset, h - inset),
+            (-1, -1, w - inset, h - inset),
+        ):
+            pygame.draw.line(layer, frame, (px, py), (px + x_dir * segment, py), thickness)
+            pygame.draw.line(layer, frame, (px, py), (px, py + y_dir * segment), thickness)
+
+        # برند برنامه
+        brand = self._text_surface("ROZI", int(23 * s), accent, bold=True, rtl=False)
+        layer.blit(brand, (int(46 * s), int(44 * s)))
+        pygame.draw.circle(
+            layer,
+            accent,
+            (int(46 * s) + brand.get_width() + int(11 * s), int(44 * s) + int(10 * s)),
+            max(2, int(4 * s)),
+        )
+        self._blit_text(
+            layer,
+            "دستیار مالی هوشمند",
+            int(13 * s),
+            muted,
+            topleft=(int(46 * s), int(44 * s) + brand.get_height() + int(3 * s)),
+        )
+
+        # ساعت
+        now_text = time.strftime("%H:%M")
+        self._clock_text = now_text
+        clock = self._text_surface(now_text, int(20 * s), muted, rtl=False)
+        layer.blit(clock, clock.get_rect(topright=(w - int(46 * s), int(46 * s))))
+
+        # نوار وضعیت
+        label, hint = self._STATUS_FA.get(emotion, self._STATUS_FA["idle"])
+        pill_w = int(min(w * 0.76, 640 * s))
+        pill_h = int(76 * s)
+        pill = pygame.Rect(0, 0, pill_w, pill_h)
+        pill.center = (w // 2, h - int(62 * s))
+
+        panel = pygame.Surface(pill.size, pygame.SRCALPHA)
+        pygame.draw.rect(panel, (6, 12, 22, 198), panel.get_rect(), border_radius=pill_h // 2)
+        pygame.draw.rect(
+            panel, (*accent, 110), panel.get_rect(),
+            width=max(1, int(2 * s)), border_radius=pill_h // 2,
+        )
+        layer.blit(panel, pill.topleft)
+
+        # چراغ وضعیت با هالهٔ تپنده
+        beat = 0.5 + 0.5 * math.sin(self._pulse * 2.4)
+        dot = (pill.left + int(30 * s), pill.centery - int(8 * s))
+        pygame.draw.circle(layer, _lerp_color(accent, (255, 255, 255), 0.7 * beat),
+                           dot, max(3, int(6 * s)))
+        pygame.draw.circle(layer, _lerp_color((6, 12, 22), accent, 0.45),
+                           dot, max(5, int(11 * s)), max(1, int(1 * s)))
+
+        self._blit_text(
+            layer, label, int(20 * s), (236, 246, 255),
+            center=(pill.centerx, pill.top + int(25 * s)), bold=True,
+        )
+        if hint:
+            self._blit_text(
+                layer,
+                self._fit_text(hint, int(13 * s), pill_w - int(120 * s)),
+                int(13 * s), muted, center=(pill.centerx, pill.top + int(50 * s)),
+            )
+
+    # ------------------------------------------------------------------ #
+    # انتخاب میکروفون از روی صفحه
+    # ------------------------------------------------------------------ #
+    def _sync_cursor(self, visible):
+        if self._cursor_visible != visible:
+            try:
+                pygame.mouse.set_visible(visible)
+            except Exception:
+                pass
+            self._cursor_visible = visible
+
+    def _picker_layout(self):
+        """هندسهٔ پنل و ردیف‌ها؛ هم برای رسم و هم برای تشخیص کلیک استفاده می‌شود."""
+        s = self.scale
+        w, h = self._layer.get_size()
+        devices = self.picker.devices if self.picker is not None else []
+        total = len(devices)
+        visible_rows = max(1, min(total if total else 1, 6))
+        row_h = int(52 * s)
+        head, foot = int(92 * s), int(50 * s)
+        panel_w = int(min(w * 0.52, 540 * s))
+        panel = pygame.Rect(0, 0, panel_w, head + visible_rows * row_h + foot)
+        panel.center = (w // 2, h // 2)
+
+        if total > visible_rows and self.picker is not None:
+            selected = self.picker.selected
+            if selected < self._picker_scroll:
+                self._picker_scroll = selected
+            elif selected >= self._picker_scroll + visible_rows:
+                self._picker_scroll = selected - visible_rows + 1
+        else:
+            self._picker_scroll = 0
+
+        rows = []
+        for slot in range(visible_rows):
+            position = self._picker_scroll + slot
+            if position >= total:
+                break
+            rect = pygame.Rect(
+                panel.left + int(16 * s),
+                panel.top + head + slot * row_h,
+                panel_w - int(32 * s),
+                row_h - int(8 * s),
+            )
+            rows.append((position, rect))
+        return panel, rows
+
+    def _layer_pos(self, pos):
+        target_w, target_h = self._target
+        layer_w, layer_h = self._layer.get_size()
+        return (
+            (pos[0] - self._offset[0]) * layer_w / max(1, target_w),
+            (pos[1] - self._offset[1]) * layer_h / max(1, target_h),
+        )
+
+    def _picker_row_at(self, pos):
+        if self.picker is None:
+            return None
+        _, rows = self._picker_layout()
+        x, y = self._layer_pos(pos)
+        for position, rect in rows:
+            if rect.collidepoint(x, y):
+                return position
+        return None
+
+    def _handle_picker_events(self, events):
+        picker = self.picker
+        if picker is None or not picker.visible:
+            return
+        devices = picker.devices
+        for event in events:
+            if event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_UP, pygame.K_w):
+                    picker.move(-1)
+                elif event.key in (pygame.K_DOWN, pygame.K_s):
+                    picker.move(1)
+                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                    picker.confirm()
+                elif pygame.K_1 <= event.key <= pygame.K_9:
+                    position = event.key - pygame.K_1
+                    if position < len(devices):
+                        picker.confirm(position)
+            elif event.type == pygame.MOUSEMOTION:
+                position = self._picker_row_at(event.pos)
+                if position is not None:
+                    picker.select(position)
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                position = self._picker_row_at(event.pos)
+                if position is not None:
+                    picker.confirm(position)
+            elif event.type == pygame.MOUSEWHEEL:
+                picker.move(-event.y)
+
+    def _draw_picker(self, layer):
+        s = self.scale
+        w, h = layer.get_size()
+        accent = (0, 226, 255)
+        devices = self.picker.devices if self.picker is not None else []
+        selected = self.picker.selected if self.picker is not None else 0
+        panel, rows = self._picker_layout()
+
+        # تیره کردن چهره و نور ملایم پشت پنل
+        backdrop = self._overlay
+        backdrop.fill((0, 0, 0, 0))
+        backdrop.fill((2, 5, 11, 214))
+        for step in range(7, 0, -1):
+            pygame.draw.circle(backdrop, (*accent, 5), (w // 2, h // 2), int(w * 0.30) * step // 7)
+        layer.blit(backdrop, (0, 0))
+
+        panel_surface = pygame.Surface(panel.size, pygame.SRCALPHA)
+        pygame.draw.rect(panel_surface, (9, 16, 29, 246), panel_surface.get_rect(),
+                         border_radius=int(20 * s))
+        pygame.draw.rect(
+            panel_surface,
+            (*accent, 160),
+            pygame.Rect(int(18 * s), int(2 * s), panel.width - int(36 * s), max(2, int(3 * s))),
+            border_radius=2,
+        )
+        pygame.draw.rect(panel_surface, (*accent, 70), panel_surface.get_rect(),
+                         width=max(1, int(2 * s)), border_radius=int(20 * s))
+        layer.blit(panel_surface, panel.topleft)
+
+        self._blit_text(layer, "انتخاب میکروفون", int(21 * s), (238, 249, 255),
+                        center=(panel.centerx, panel.top + int(32 * s)), bold=True)
+        self._blit_text(layer, "دستگاهی که با آن صحبت می‌کنید را انتخاب کنید",
+                        int(11 * s), (118, 146, 170),
+                        center=(panel.centerx, panel.top + int(58 * s)))
+
+        if not devices:
+            self._blit_text(layer, "در حال شناسایی میکروفون‌ها…", int(14 * s),
+                            (150, 180, 200), center=(panel.centerx, panel.centery))
+
+        for position, rect in rows:
+            is_selected = position == selected
+            row_surface = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(row_surface, (*accent, 44 if is_selected else 14),
+                             row_surface.get_rect(), border_radius=int(12 * s))
+            pygame.draw.rect(row_surface, (*accent, 150 if is_selected else 38),
+                             row_surface.get_rect(), width=max(1, int(2 * s)),
+                             border_radius=int(12 * s))
+            layer.blit(row_surface, rect.topleft)
+
+            badge = (rect.left + int(25 * s), rect.centery)
+            pygame.draw.circle(layer, accent if is_selected else (23, 39, 57),
+                               badge, max(3, int(13 * s)))
+            number = self._text_surface(
+                str(devices[position][0]), int(12 * s),
+                (4, 12, 20) if is_selected else (146, 176, 196), bold=True, rtl=False,
+            )
+            layer.blit(number, number.get_rect(center=badge))
+
+            name = self._fit_text(
+                devices[position][1] or f"دستگاه {devices[position][0]}",
+                int(14 * s), rect.width - int(70 * s), rtl=False,
+            )
+            self._blit_text(
+                layer, name, int(14 * s),
+                (228, 242, 252) if is_selected else (146, 170, 190),
+                topleft=(rect.left + int(46 * s), rect.centery - int(9 * s)), rtl=False,
+            )
+
+            if is_selected:
+                tip = rect.right - int(20 * s)
+                pygame.draw.polygon(layer, accent, [
+                    (tip, rect.centery - int(6 * s)),
+                    (tip, rect.centery + int(6 * s)),
+                    (tip + int(8 * s), rect.centery),
+                ])
+
+        self._blit_text(
+            layer, "انتخاب با بالا و پایین   •   تأیید با Enter   •   یا کلیک روی نام",
+            int(11 * s), (104, 130, 156),
+            center=(panel.centerx, panel.bottom - int(24 * s)),
+        )

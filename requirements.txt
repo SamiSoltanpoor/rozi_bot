@@ -8,3 +8,4 @@ balethon
 edge-tts
 Pillow
 pyserial
+tgju

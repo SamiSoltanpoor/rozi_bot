@@ -9,11 +9,14 @@ CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-4.1-mini")
 # گزینه‌ها: "gemini" (طبیعی‌ترین صدا) یا "edge" (سریع‌تر و همیشه در دسترس)
 TTS_ENGINE = os.getenv("TTS_ENGINE", "gemini")
 TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-tts")
-# صداهای Gemini TTS: Kore, Puck, Leda, Charon, Aoede
-TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
+# صداهای زنانهٔ Gemini TTS: Sulafat (گرم)، Kore (محکم)، Leda (جوان)، Aoede (سبک)،
+# Zephyr (درخشان)، Achernar (نرم)، Callirrhoe، Autonoe، Despina، Erinome، Gacrux
+TTS_VOICE = os.getenv("TTS_VOICE", "Sulafat")
+TTS_FALLBACK_VOICE = os.getenv("TTS_FALLBACK_VOICE", "Kore")
 TTS_INSTRUCTIONS = os.getenv(
     "TTS_INSTRUCTIONS",
-    "به فارسی روان، گرم و طبیعی مثل یک گوینده حرفه‌ای صحبت کن. لحن دوستانه و آرام باشد.",
+    "با صدای زنانهٔ گرم و طبیعی، به فارسی روان و با لحن دوستانه و پرانرژی صحبت کن. "
+    "همهٔ متن را فارسی و با تلفظ درستِ کلمه‌ها بخوان؛ کلمه‌ها را نصفه، قاطی یا با لهجهٔ عربی ادا نکن.",
 )
 
 # صدای پشتیبان Edge-TTS (همیشه به‌عنوان fallback استفاده می‌شود)

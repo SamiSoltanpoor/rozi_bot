@@ -5,6 +5,7 @@ import queue
 import re
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List
 
 import edge_tts
@@ -19,14 +20,39 @@ from config import (
     GAPGPT_API_KEY,
     GAPGPT_BASE_URL,
     TTS_ENGINE,
+    TTS_FALLBACK_VOICE,
     TTS_INSTRUCTIONS,
     TTS_MODEL,
     TTS_VOICE,
 )
+from fa_speech import prepare_for_tts
 from servo_link import hands
+try:
+    from tradersarena_client import industries as tradersarena_industries
+    from tradersarena_client import market_flow as tradersarena_market_flow
+except Exception as _ta_error:  # نباید خطای این منبع، کل دستیار را از کار بیندازد
+    print(f"[TradersArena] غیرفعال است: {_ta_error}")
+
+    def tradersarena_market_flow():
+        return {"error": "دسترسی به داده‌های تریدرزآرنا فعال نیست"}
+
+    def tradersarena_industries(group: str = "", sort: str = "", limit: int = 8):
+        return {"error": "دسترسی به داده‌های تریدرزآرنا فعال نیست"}
+
+try:
+    from dollar_value import dollar_value as dollar_value_of
+    from price_client import get_asset_price
+except Exception as _price_error:  # نباید خطای قیمت دلار و ارز، کل دستیار را از کار بیندازد
+    print(f"[Price] قیمت دلار و ارز غیرفعال است: {_price_error}")
+
+    def get_asset_price(asset: str):
+        return {"error": "دسترسی به قیمت دلار و ارز فعال نیست"}
+
+    def dollar_value_of(what: str):
+        return {"error": "دسترسی به قیمت دلار و ارز فعال نیست"}
+
 from brs_client import (
     get_bourse_index,
-    get_gold_currency_crypto,
     get_market_overview,
     get_market_queues,
     get_stock_symbol_info,
@@ -50,7 +76,10 @@ SYSTEM_PROMPT = """
    - شاخص کل و شاخص هم‌وزن → get_bourse_index
    - وضعیت کلی بازار، پرمعامله‌ها، بیشترین رشد و افت → get_market_overview
    - روند، سقف و کف، تحلیل تکنیکال و مقایسه بازه‌ای → get_symbol_price_history
-   - دلار، طلا، سکه، رمزارز و کالاهای جهانی → get_gold_currency_crypto
+   - قیمت دلار آزاد، یورو، درهم، پوند، لیر، هر ارز، طلای ۱۸ و ۲۴ عیار، مثقال، سکه امامی و بهار آزادی، نیم و ربع و گرمی، انس طلا و انس نقره، بیت‌کوین و تتر و بقیه رمزارزها → get_asset_price
+   - ارزش دلاری یک شرکت (مثلاً «ارزش دلاری فولاد چنده») یا ارزش دلاری کل بورس → get_dollar_value
+   - ورود یا خروج پول حقیقی، سرانه خرید و فروش، قدرت خرید بازار، تعداد خریداران و فروشندگان و تعداد نمادهای مثبت و منفی → get_market_flow
+   - وضعیت یک گروه صنعت (خودرو، بانک، فلزات، صندوق‌ها) یا صنعتی که بیشترین ورود پول و بازدهی را داشته → get_industry_flow
 5. عدد را خودت تبدیل یا گرد نکن. هر جا برای عدد کلید «به حروف» یا «حروف» وجود دارد، دقیقاً همان رشته را عیناً در پاسخ بگذار. اگر رشته حروف نبود، عدد و واحد را همان‌طور که در ابزار آمده بگو (قیمت به تومان).
 6. برای هر نماد در پاسخ نام شرکت را هم بگو تا کاربر مطمئن شود نماد درستی است. حجم معاملات و حجم صف را به «میلیون سهم» بگو، نه تومان.
 7. وقتی کاربر «بهترین سهم» یا پیشنهاد می‌خواهد، الکی رد نکن: از screen_symbols دو یا سه گزینه واقعی را با دلیل کوتاه (ارزش معاملات، پی بر ای، فشار خرید حقیقی، صف) نام ببر و در آخر یک جمله بگو که این تحلیل داده‌محور است و توصیه سرمایه‌گذاری نیست.
@@ -58,6 +87,7 @@ SYSTEM_PROMPT = """
 7. اگر نماد پیدا نشد، از کاربر بخواه نام نماد را واضح‌تر بگوید. هرگز اطلاعات ساختگی نساز.
 8. تاریخ امروز را در نظر بگیر و اگر داده بازار مربوط به آخرین روز معاملاتی است، همان را شفاف بگو.
 9. اگر ابزار خطا داد یا داده‌ای نداشت، بگو «الان به این داده دسترسی ندارم» و هرگز عدد از خودت نساز.
+10. برای ارزش دلاری حتماً get_dollar_value را صدا بزن و خودت ارزش بازار را در نرخ دلار ضرب یا تقسیم نکن.
 """
 
 TOOLS = [
@@ -115,9 +145,35 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "get_gold_currency_crypto",
-            "description": "قیمت طلا، سکه، دلار، ارز و رمزارز؛ در صورت محدودیت، قیمت‌های جهانی فلزات و انرژی.",
-            "parameters": {"type": "object", "properties": {}},
+            "name": "get_asset_price",
+            "description": "قیمت لحظه‌ای دلار آزاد، یورو، درهم و هر ارز، طلای ۱۸ و ۲۴ عیار، مثقال، سکه امامی و بهار آزادی، نیم و ربع و گرمی سکه، انس طلا و انس نقره و رمزارزها مثل بیت‌کوین، اتریوم و تتر.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "asset": {
+                        "type": "string",
+                        "description": "نام دارایی، مثل دلار، یورو، درهم، طلای ۱۸، سکه امامی، انس طلا، بیت‌کوین، تتر",
+                    }
+                },
+                "required": ["asset"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_dollar_value",
+            "description": "ارزش دلاری شرکت یا کل بازار: ارزش بازار به تومان تقسیم بر نرخ دلار آزاد. عدد تومانی ارزش بازار، نرخ دلار و ارزش دلاری به میلیارد و میلیون دلار را برمی‌گرداند. برای پرسش‌هایی مثل «ارزش دلاری فولاد چنده» یا «ارزش دلاری بورس چنده».",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "what": {
+                        "type": "string",
+                        "description": "نام نماد شرکت مثل فولاد یا خودرو، یا «بورس»/«کل بازار» برای ارزش دلاری کل بازار",
+                    }
+                },
+                "required": ["what"],
+            },
         },
     },
     {
@@ -154,6 +210,35 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_market_flow",
+            "description": "جریان پول بازار از تریدرزآرنا: ورود یا خروج پول حقیقی، ارزش خرید و فروش حقیقی و حقوقی و درصدهایشان، سرانه خرید و فروش، قدرت خرید، تعداد خریداران و فروشندگان و تعداد نمادهای مثبت و منفی.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_industry_flow",
+            "description": "جدول گروه‌های صنعت بورس از تریدرزآرنا: ورود پول حقیقی، ارزش خرید و فروش حقیقی، سرانه خرید و فروش، قدرت خرید، برآیند سفارش‌ها و بازدهی هر گروه. برای پرسش درباره یک صنعت خاص یا صنایع با بیشترین ورود پول.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "group": {
+                        "type": "string",
+                        "description": "بخشی از نام گروه صنعت، مثل خودرو، بانک، فلزات، پتروشیمی، صندوق (اختیاری)",
+                    },
+                    "sort": {
+                        "type": "string",
+                        "description": "یکی از: ورود پول، بازدهی، ارزش معاملات، قدرت خرید، سرانه خرید، خرید حقیقی، سفارش",
+                    },
+                    "limit": {"type": "integer", "description": "تعداد گروه‌ها، پیش‌فرض ۸"},
+                },
+            },
+        },
+    },
 ]
 
 _TOOL_FUNCTIONS = {
@@ -163,10 +248,15 @@ _TOOL_FUNCTIONS = {
     "get_symbol_price_history": lambda args: get_symbol_price_history(
         args.get("symbol_name", ""), args.get("days", 30)
     ),
-    "get_gold_currency_crypto": lambda args: get_gold_currency_crypto(),
+    "get_asset_price": lambda args: get_asset_price(args.get("asset", "")),
+    "get_dollar_value": lambda args: dollar_value_of(args.get("what", "")),
     "get_market_queues": lambda args: get_market_queues(args.get("limit", 8)),
     "screen_symbols": lambda args: screen_symbols(
         args.get("criteria", "پرمعامله"), args.get("group", ""), args.get("limit", 5)
+    ),
+    "get_market_flow": lambda args: tradersarena_market_flow(),
+    "get_industry_flow": lambda args: tradersarena_industries(
+        args.get("group", ""), args.get("sort", "ورود پول"), args.get("limit", 8)
     ),
 }
 
@@ -274,15 +364,19 @@ def clean_for_speech(text: str) -> str:
     text = _URL_RE.sub(" ", text)
     text = _MARKDOWN_RE.sub(" ", text)
     text = _EMOJI_RE.sub(" ", text)
-    text = text.replace("...", "، ").replace("..", "، ")
+    text = text.replace("...", "، ").replace("..", "، ").replace("…", "، ")
     text = re.sub(r"\s*\(\s*", "، ", text)
     text = re.sub(r"\s*\)\s*", "، ", text)
     text = re.sub(r"[ \t]+", " ", text)
-    return text.strip()
+    # اعداد، درصد، اصطلاح‌های لاتین و نیم‌فاصله برای تلفظ درست ساده می‌شوند
+    return prepare_for_tts(text.strip())
 
 
-def split_for_speech(text: str, max_len: int = 220) -> List[str]:
-    """تقسیم متن به جمله‌های کوتاه تا پخش صدا با تأخیر کمتر شروع شود و آهنگ کلام طبیعی‌تر باشد."""
+def split_for_speech(text: str, max_len: int = 220, first_len: int = None) -> List[str]:
+    """تقسیم متن به جمله‌های کوتاه تا پخش صدا با تأخیر کمتر شروع شود و آهنگ کلام طبیعی‌تر باشد.
+
+    first_len: اگر داده شود، تکهٔ اول کوتاه‌تر بریده می‌شود تا همان لحظه شروع به حرف زدن کند.
+    """
     pieces = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
 
     chunks: List[str] = []
@@ -301,6 +395,17 @@ def split_for_speech(text: str, max_len: int = 220) -> List[str]:
             piece = piece[cut:].strip()
         if piece:
             chunks.append(piece)
+
+    if first_len and chunks and len(chunks[0]) > first_len:
+        head = chunks[0]
+        cut = head.rfind("،", 0, first_len)
+        if cut < first_len // 3:
+            cut = head.rfind(" ", 0, first_len)
+        if cut > 0:
+            rest = head[cut:].strip(" ،")
+            chunks[0:1] = [head[:cut].strip(" ،")]
+            if rest:
+                chunks.insert(1, rest)
     return chunks
 
 
@@ -327,43 +432,75 @@ def _synth_edge(text: str, out_path: str) -> bool:
         return False
 
 
-def _synth_gemini(text: str, out_path: str) -> bool:
-    try:
-        kwargs = {"model": TTS_MODEL, "voice": TTS_VOICE, "input": text}
-        if TTS_INSTRUCTIONS:
-            try:
-                with client.audio.speech.with_streaming_response.create(
-                    instructions=TTS_INSTRUCTIONS, **kwargs
-                ) as response:
-                    response.stream_to_file(out_path)
-            except TypeError:
-                # نسخه‌های قدیمی SDK پارامتر instructions را نمی‌شناسند
-                with client.audio.speech.with_streaming_response.create(**kwargs) as response:
-                    response.stream_to_file(out_path)
-        else:
-            with client.audio.speech.with_streaming_response.create(**kwargs) as response:
-                response.stream_to_file(out_path)
-        return _audio_is_valid(out_path)
-    except Exception as exc:
-        print(f"[Gemini TTS Fallback] استفاده از صدای پشتیبان: {exc}")
+def _gemini_attempt(text: str, out_path: str, voice: str) -> bool:
+    """یک درخواست TTS به Gemini؛ فقط wav را قبول می‌کند (pcm/wav پشتیبانی می‌شود)."""
+    kwargs = {"model": TTS_MODEL, "voice": voice, "input": text, "response_format": "wav"}
+    if TTS_INSTRUCTIONS:
+        kwargs["instructions"] = TTS_INSTRUCTIONS
+    response = client.audio.speech.create(**kwargs)
+    data = response.content
+    if not data:
         return False
+    with open(out_path, "wb") as handle:
+        handle.write(data)
+    return _audio_is_valid(out_path)
+
+
+def _synth_gemini(text: str, out_path: str) -> bool:
+    """صدای زنانهٔ Gemini؛ اگر صدا رد شود با صدای زنانهٔ پشتیبان دوباره تلاش می‌کند."""
+    voices = [TTS_VOICE]
+    if TTS_FALLBACK_VOICE and TTS_FALLBACK_VOICE != TTS_VOICE:
+        voices.append(TTS_FALLBACK_VOICE)
+    for voice in voices:
+        try:
+            if _gemini_attempt(text, out_path, voice):
+                return True
+        except Exception as exc:
+            print(f"[Gemini TTS Error] voice={voice}: {exc}")
+    return False
+
+
+# کش فایل‌های صوتی عبارت‌های تکراری (سلام، خداحافظ و…) تا پخش آن‌ها فوری باشد
+_AUDIO_CACHE = {}
+_CACHE_LIMIT = 30
+
+
+def _write_cached(data: bytes, suffix: str) -> str:
+    fd, path = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    with open(path, "wb") as handle:
+        handle.write(data)
+    return path
 
 
 def _synthesize_chunk(text: str) -> str:
-    """تولید فایل صوتی یک تکه متن؛ ابتدا صدای طبیعی و در صورت خطا صدای پشتیبان."""
-    suffix = ".wav" if TTS_ENGINE == "gemini" else ".mp3"
-    fd, path = tempfile.mkstemp(suffix=suffix)
-    os.close(fd)
+    """تولید فایل صوتی یک تکه متن؛ ابتدا Gemini و در صورت خطا صدای پشتیبان."""
+    cache_key = (TTS_ENGINE, TTS_VOICE, text)
+    cached = _AUDIO_CACHE.get(cache_key)
+    if cached:
+        return _write_cached(cached, ".wav" if TTS_ENGINE == "gemini" else ".mp3")
 
-    engines = [_synth_gemini, _synth_edge] if TTS_ENGINE == "gemini" else [_synth_edge, _synth_gemini]
-    for engine in engines:
+    engines = [(_synth_gemini, ".wav"), (_synth_edge, ".mp3")]
+    if TTS_ENGINE != "gemini":
+        engines.reverse()
+
+    for engine, suffix in engines:
+        fd, path = tempfile.mkstemp(suffix=suffix)
+        os.close(fd)
         if engine(text, path):
+            if len(text) <= 200:
+                try:
+                    with open(path, "rb") as handle:
+                        _AUDIO_CACHE[cache_key] = handle.read()
+                    if len(_AUDIO_CACHE) > _CACHE_LIMIT:
+                        _AUDIO_CACHE.pop(next(iter(_AUDIO_CACHE)))
+                except OSError:
+                    pass
             return path
-
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
     return ""
 
 
@@ -376,17 +513,24 @@ def speak_natural(text: str) -> None:
     if not cleaned:
         return
 
-    chunks = split_for_speech(cleaned)
+    # تکه‌های کوتاه‌تر = شروع سریع‌تر صدا (Gemini کندتر از Edge است)
+    if TTS_ENGINE == "gemini":
+        chunks = split_for_speech(cleaned, max_len=130, first_len=45)
+    else:
+        chunks = split_for_speech(cleaned, max_len=220)
     if not chunks:
         return
 
     audio_queue: "queue.Queue[str]" = queue.Queue()
 
     def producer() -> None:
-        for chunk in chunks:
-            path = _synthesize_chunk(chunk)
-            if path:
-                audio_queue.put(path)
+        # چند تکه هم‌زمان ساخته می‌شوند تا پخش پشت سر هم وقفه نخورد
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(_synthesize_chunk, chunk) for chunk in chunks]
+            for future in futures:
+                path = future.result()
+                if path:
+                    audio_queue.put(path)
         audio_queue.put("")
 
     threading.Thread(target=producer, daemon=True).start()
