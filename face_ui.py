@@ -122,6 +122,11 @@ class EmoBotFace:
         self._cursor_visible = None
         self._picker_scroll = 0
         self._clock_text = ""
+        # پرسش تأیید خروج (دو بار کلیک روی صفحه یا Enter)
+        self._exit_prompt = False
+        self._exit_selected = 1  # ۰ = بله، ۱ = خیر
+        self._last_click_pos = None
+        self._last_click_time = 0.0
 
         # ذرات پس‌زمینه (مختصات نسبی تا با تغییر رزولوشن هم درست باشند)
         rng = random.Random(2024)
@@ -382,7 +387,7 @@ class EmoBotFace:
 
             events = pygame.event.get()
             picker_visible = self.picker is not None and self.picker.visible
-            self._sync_cursor(picker_visible)
+            self._sync_cursor(picker_visible or self._exit_prompt)
 
             for event in events:
                 if event.type == pygame.QUIT:
@@ -391,11 +396,24 @@ class EmoBotFace:
                     self._window_size = (max(320, event.w), max(240, event.h))
                     self._init_display()
                 elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE:
+                    if self._exit_prompt:
+                        self._handle_exit_key(event)
+                    elif event.key == pygame.K_ESCAPE:
                         self.stop_event.set()
                     elif event.key == pygame.K_F11:
                         self.fullscreen = not self.fullscreen
                         self._init_display()
+                    elif (
+                        event.key in (pygame.K_RETURN, pygame.K_KP_ENTER)
+                        and not picker_visible
+                    ):
+                        # Enter روی صفحهٔ ربات: پرسش خروج
+                        self._open_exit_prompt()
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if self._exit_prompt:
+                        self._handle_exit_click(event.pos)
+                    elif not picker_visible:
+                        self._register_click(event.pos)
             if picker_visible:
                 self._handle_picker_events(events)
 
@@ -420,6 +438,9 @@ class EmoBotFace:
                 self._draw_picker(layer)
             else:
                 self._draw_hud(layer, emotion, color)
+
+            if self._exit_prompt:
+                self._draw_exit_prompt(layer, color)
 
             if self._canvas is None:
                 # اندازهٔ لایه دقیقاً اندازهٔ صفحه است: بدون نوار سیاه و بدون افت کیفیت
@@ -761,6 +782,134 @@ class EmoBotFace:
     # ------------------------------------------------------------------ #
     # انتخاب میکروفون از روی صفحه
     # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    # پرسش تأیید خروج
+    # ------------------------------------------------------------------ #
+    def _open_exit_prompt(self):
+        """پرسش «آیا می‌خواهید خارج شوید؟» را باز می‌کند."""
+        self._exit_prompt = True
+        self._exit_selected = 1  # پیش‌فرض روی «خیر» تا خروج ناخواسته نشود
+        self._last_click_pos = None
+        self._last_click_time = 0.0
+
+    def _close_exit_prompt(self):
+        self._exit_prompt = False
+        self._last_click_pos = None
+        self._last_click_time = 0.0
+
+    def _register_click(self, pos):
+        """دو کلیک پشت‌سرهم و نزدیک به هم روی صفحه، پرسش خروج را باز می‌کند."""
+        now = time.monotonic()
+        last = self._last_click_pos
+        if (
+            last is not None
+            and now - self._last_click_time <= 0.6
+            and abs(pos[0] - last[0]) <= 40
+            and abs(pos[1] - last[1]) <= 40
+        ):
+            self._open_exit_prompt()
+        else:
+            self._last_click_pos = pos
+            self._last_click_time = now
+
+    def _handle_exit_key(self, event):
+        """کلیدها وقتی پرسش خروج باز است: Enter = انتخاب، Esc = خیر."""
+        if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self._exit_selected == 0:
+                self.stop_event.set()
+            else:
+                self._close_exit_prompt()
+        elif event.key in (pygame.K_ESCAPE, pygame.K_n, pygame.K_BACKSPACE):
+            self._close_exit_prompt()
+        elif event.key == pygame.K_y:
+            self.stop_event.set()
+        elif event.key == pygame.K_RIGHT:
+            self._exit_selected = 0
+        elif event.key == pygame.K_LEFT:
+            self._exit_selected = 1
+
+    def _handle_exit_click(self, pos):
+        """کلیک روی «بله» برنامه را می‌بندد، «خیر» پرسش را می‌بندد."""
+        x, y = self._layer_pos(pos)
+        _, yes, no = self._exit_layout()
+        if yes.collidepoint(x, y):
+            self.stop_event.set()
+        elif no.collidepoint(x, y):
+            self._close_exit_prompt()
+
+    def _exit_layout(self):
+        """هندسهٔ پنل و دو دکمه؛ هم برای رسم و هم برای تشخیص کلیک."""
+        s = self.scale
+        w, h = self._layer.get_size()
+        panel_w = int(min(w * 0.52, 560 * s))
+        panel_h = int(250 * s)
+        panel = pygame.Rect(0, 0, panel_w, panel_h)
+        panel.center = (w // 2, h // 2)
+
+        side = int(30 * s)
+        gap = int(20 * s)
+        btn_h = int(56 * s)
+        btn_w = (panel_w - side * 2 - gap) // 2
+        top = panel.bottom - int(38 * s) - btn_h
+        # چیدمان راست‌به‌چپ: «بله» سمت راست، «خیر» سمت چپ
+        yes = pygame.Rect(panel.right - side - btn_w, top, btn_w, btn_h)
+        no = pygame.Rect(panel.left + side, top, btn_w, btn_h)
+        return panel, yes, no
+
+    def _draw_exit_prompt(self, layer, color):
+        s = self.scale
+        accent = tuple(max(0, min(255, int(c))) for c in color)
+        panel, yes, no = self._exit_layout()
+
+        try:
+            mouse = self._layer_pos(pygame.mouse.get_pos())
+        except Exception:
+            mouse = (-1, -1)
+        if yes.collidepoint(mouse):
+            self._exit_selected = 0
+        elif no.collidepoint(mouse):
+            self._exit_selected = 1
+
+        backdrop = self._overlay
+        backdrop.fill((0, 0, 0, 0))
+        backdrop.fill((2, 5, 11, 205))
+        layer.blit(backdrop, (0, 0))
+
+        panel_surface = pygame.Surface(panel.size, pygame.SRCALPHA)
+        pygame.draw.rect(panel_surface, (9, 16, 29, 248), panel_surface.get_rect(),
+                         border_radius=int(22 * s))
+        pygame.draw.rect(
+            panel_surface,
+            (*accent, 170),
+            pygame.Rect(int(20 * s), int(2 * s), panel.width - int(40 * s),
+                        max(2, int(3 * s))),
+            border_radius=2,
+        )
+        pygame.draw.rect(panel_surface, (*accent, 80), panel_surface.get_rect(),
+                         width=max(1, int(2 * s)), border_radius=int(22 * s))
+        layer.blit(panel_surface, panel.topleft)
+
+        self._blit_text(layer, "آیا می‌خواهید خارج شوید؟", int(22 * s), (238, 249, 255),
+                        center=(panel.centerx, panel.top + int(52 * s)), bold=True)
+        self._blit_text(layer, "برای خروج، بله را انتخاب کنید", int(12 * s),
+                        (120, 148, 172),
+                        center=(panel.centerx, panel.top + int(88 * s)))
+
+        for index, rect, label in ((0, yes, "بله"), (1, no, "خیر")):
+            selected = index == self._exit_selected
+            button = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(button, (*accent, 210 if selected else 26),
+                             button.get_rect(), border_radius=int(14 * s))
+            pygame.draw.rect(button, (*accent, 190 if selected else 60),
+                             button.get_rect(), width=max(1, int(2 * s)),
+                             border_radius=int(14 * s))
+            layer.blit(button, rect.topleft)
+            self._blit_text(
+                layer, label, int(18 * s),
+                (4, 12, 20) if selected else (228, 242, 252),
+                center=rect.center, bold=True,
+            )
+
     def _sync_cursor(self, visible):
         if self._cursor_visible != visible:
             try:
